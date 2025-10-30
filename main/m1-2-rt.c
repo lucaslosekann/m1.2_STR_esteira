@@ -16,13 +16,22 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "freertos_config_cases.h"
+#include "nvs_flash.h"
+#include "sntp_client.h"
 #include "soc/rtc_periph.h"
 #include "soc/sens_periph.h"
+#include "structs.h"
+#include "tcp_client.h"
+#include "udp_client.h"
+#include "wifi.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
 #define TAG "ESTEIRA"
+
+// #define TCP
+#define LED_GPIO 2
 
 #define TOUCH_THRESH_NO_USE (0)
 #define TOUCHPAD_FILTER_TOUCH_PERIOD (10)
@@ -67,13 +76,10 @@
 static TaskHandle_t hENC = NULL, hCTRL = NULL, hSORT = NULL, hSAFE = NULL, hLOAD = NULL;
 
 // Fila de eventos para o SORT_ACT
-typedef struct {
-    int64_t t_evt_us; // timestamp do toque (para logging/latência)
-} sort_evt_t;
-static QueueHandle_t qSort = NULL;
+QueueHandle_t qSort = NULL;
+QueueHandle_t qEStop = NULL;
 
 // Semáforos para E-stop e HMI
-static SemaphoreHandle_t semEStop = NULL;
 static SemaphoreHandle_t semHMI = NULL;
 static SemaphoreHandle_t semLoad = NULL;
 
@@ -86,15 +92,6 @@ typedef struct {
 
 static belt_state_t g_belt = {.rpm = 0.f, .pos_mm = 0.f, .set_rpm = 120.0f};
 
-typedef struct {
-    int64_t now_us;
-    char etype;         // 'I' = ISR, 'T' = TASK
-    char touch;         // 'A','B','C','D' ou 0
-    int64_t evt_ts_us;  // timestamp do evento (ISR) ou 0
-    char task_name[16]; // e.g. "SAFETY"
-    int64_t start_us;
-    int64_t end_us;
-} log_msg_t;
 static QueueHandle_t qLog = NULL;
 
 static void apply_cpu_config(void) {
@@ -107,23 +104,25 @@ static void task_logger(void *arg) {
     log_msg_t msg;
     for (;;) {
         if (xQueueReceive(qLog, &msg, portMAX_DELAY) == pdTRUE) {
-            // imprime em contexto de task (seguro)
-            printf("%lld,%s,%s,%s,%lld,%s,%lld,%lld\n", msg.now_us, SCENARIO_NAME, (msg.etype == 'I') ? "ISR" : "TASK",
-                   (msg.touch != 0) ? (char[]){msg.touch, 0} : "", msg.evt_ts_us, msg.task_name, msg.start_us, msg.end_us);
+            msg.now_us = esp_timer_get_time() + get_time_offset();
+            tcp_transmit(msg);
+            msg.now_us = esp_timer_get_time() + get_time_offset();
+            udp_transmit(msg);
         }
     }
 }
 
-static inline void log_csv(const char *etype_str, char touch, int64_t evt_ts, const char *task, int64_t start_us, int64_t end_us,
-                           BaseType_t *xHigherPriorityTaskWoken) {
+inline void log_csv(const char *etype_str, char touch, int64_t evt_ts, const char *task, int64_t start_us, int64_t end_us,
+                    BaseType_t *xHigherPriorityTaskWoken) {
+    static int32_t seq = 0;
     log_msg_t m = {0};
-    m.now_us = esp_timer_get_time();
+    m.seq = seq++;
     m.etype = (etype_str[0] == 'I') ? 'I' : 'T';
     m.touch = touch;
     m.evt_ts_us = evt_ts;
     strncpy(m.task_name, task ? task : "NONE", sizeof(m.task_name) - 1);
-    m.start_us = start_us;
-    m.end_us = end_us;
+    m.start_us = start_us + get_time_offset();
+    m.end_us = end_us + get_time_offset();
     // tentativa não bloqueante (em ISR use xQueueSendFromISR)
     if (xHigherPriorityTaskWoken != NULL) {
         xQueueSendFromISR(qLog, &m, xHigherPriorityTaskWoken);
@@ -205,15 +204,18 @@ static void task_sort_act(void *arg) {
 
 // ====== SAFETY_TASK (evento Touch D) ======
 static void task_safety(void *arg) {
+    sort_evt_t ev;
     for (;;) {
-        if (xSemaphoreTake(semEStop, portMAX_DELAY) == pdTRUE) {
+        if (xQueueReceive(qEStop, &ev, portMAX_DELAY) == pdTRUE) {
             int64_t t_start = esp_timer_get_time();
+            gpio_set_level(LED_GPIO, 1);
 
             g_belt.set_rpm = 0.f;
             cpu_tight_loop_us(900);
 
             int64_t t_end = esp_timer_get_time();
-            log_csv("TASK", 0, t_start, "SAFETY", t_start, t_end, NULL);
+            log_csv("TASK", 0, ev.t_evt_us, "SAFETY", t_start, t_end, NULL);
+            gpio_set_level(LED_GPIO, 0);
         }
     }
 }
@@ -227,7 +229,7 @@ static void task_inject_load(void *arg) {
             cpu_tight_loop_us(500);
 
             int64_t t_end = esp_timer_get_time();
-            log_csv("TASK", 0, t_start, "INJECT_LOAD", t_start, t_end, NULL);
+            log_csv("TASK", 0, t_start + get_time_offset(), "INJECT_LOAD", t_start, t_end, NULL);
         }
     }
 }
@@ -235,7 +237,7 @@ static void task_inject_load(void *arg) {
 // ================= ISR =================
 static void IRAM_ATTR touch_isr_handler(void *arg) {
     sort_evt_t evt;
-    evt.t_evt_us = esp_timer_get_time();
+    evt.t_evt_us = esp_timer_get_time() + get_time_offset();
     uint32_t pad_intr = touch_pad_get_status();
     touch_pad_clear_status();
 
@@ -250,7 +252,7 @@ static void IRAM_ATTR touch_isr_handler(void *arg) {
         log_csv("ISR", 'B', evt.t_evt_us, "NONE", 0, 0, &xHigherPriorityTaskWoken);
     }
     if ((pad_intr >> TP_ESTOP) & 0x01) {
-        xSemaphoreGiveFromISR(semEStop, &xHigherPriorityTaskWoken);
+        xQueueSendFromISR(qEStop, &evt, &xHigherPriorityTaskWoken);
         log_csv("ISR", 'D', evt.t_evt_us, "NONE", 0, 0, &xHigherPriorityTaskWoken);
     }
     if ((pad_intr >> TP_LOAD) & 0x01) {
@@ -289,9 +291,18 @@ static void touch_init(void) {
 
 // ====== app_main ======
 void app_main(void) {
+    ESP_ERROR_CHECK(nvs_flash_init());
+    wifi_init();
+    sntp_init_config();
+    tcp_init_config();
+    udp_init_config();
+
+    gpio_reset_pin(LED_GPIO);
+    gpio_set_direction(LED_GPIO, GPIO_MODE_OUTPUT);
+
     apply_cpu_config();
     esp_task_wdt_deinit();
-    semEStop = xSemaphoreCreateBinary();
+    qEStop = xQueueCreate(10, sizeof(sort_evt_t));
     semHMI = xSemaphoreCreateBinary();
     semLoad = xSemaphoreCreateBinary();
     qSort = xQueueCreate(10, sizeof(sort_evt_t));
@@ -304,7 +315,8 @@ void app_main(void) {
     xTaskCreatePinnedToCore(task_spd_ctrl, "SPD_CTRL", STK, NULL, PRIO_CTRL, &hCTRL, 0);
     xTaskCreatePinnedToCore(task_sort_act, "SORT_ACT", STK, NULL, PRIO_SORT, &hSORT, 0);
     xTaskCreatePinnedToCore(task_inject_load, "INJECT_LOAD", STK, NULL, PRIO_LOAD, &hLOAD, 0);
-    xTaskCreatePinnedToCore(task_logger, "LOGGER", STK, NULL, 1, NULL, 0);
+    xTaskCreatePinnedToCore(task_logger, "MONITOR_TASK", STK, NULL, 1, NULL, 0);
+    xTaskCreatePinnedToCore(vTaskSyncTime, "TIME_TASK", STK, NULL, 1, NULL, 0);
 
     const esp_timer_create_args_t periodic_timer_args = {.callback = &enc_timer_cb, .name = "enc_tick"};
     esp_timer_handle_t periodic_timer;

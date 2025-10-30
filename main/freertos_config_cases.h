@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef CONFIG_CASE
-#define CONFIG_CASE 1 // default
+#define CONFIG_CASE 8 // default
 #endif
 
 #if CONFIG_CASE == 1

@@ -1,0 +1,22 @@
+===== WCRT por tarefa =====
+ENC_SENSE       HWM(100%)=6638 µs | HWM(99%) = 3926 us
+SAFETY          HWM(100%)=1430 µs | HWM(99%) = 1422 us
+SORT_ACT        HWM(100%)=2760 µs | HWM(99%) = 2760 us
+SPD_CTRL        HWM(100%)=5405 µs | HWM(99%) = 2478 us
+TIME_TASK       HWM(100%)=13304 µs | HWM(99%) = 13304 us
+
+===== (m,k)-firm: (9,10) =====
+ENC_SENSE       Cumprimento: 98.1% das janelas
+SAFETY          Cumprimento: 91.7% das janelas
+SORT_ACT        Cumprimento: 35.7% das janelas
+SPD_CTRL        Cumprimento: 99.9% das janelas
+TIME_TASK       Cumprimento: 59.1% das janelas
+
+===== Comparação TCP vs UDP =====
+Média ping TCP: 459.11 ms
+Média ping UDP: 448.44 ms
+Média diferença: 10.66 ms
+Gráfico salvo: ping_comparison.png
+Gráfico salvo: ping_boxplot.png
+
+Arquivo salvo: analyzed_log.csv
