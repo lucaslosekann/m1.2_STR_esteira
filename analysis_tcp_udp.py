@@ -41,7 +41,7 @@ def load_data():
 def enrich_data(df):
     df["response_time_us"] = np.where(
         df["evt_ts_us"] != 0,
-        df["end_us"] - df["start_us"],
+        df["end_us"] - df["evt_ts_us"],
         df["end_us"] - df["start_us"]
     )
     df["exec_time_us"] = df["end_us"] - df["start_us"]
